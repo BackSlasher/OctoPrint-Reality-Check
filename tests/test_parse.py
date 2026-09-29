@@ -210,3 +210,77 @@ class TestGcodeMeta(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestToolchangerNozzleGuard(unittest.TestCase):
+    """Buddy's M862.1 Q raises a fatal error -- red screen, print killed -- when
+    no tool is picked, and it checks that before reading T, so naming a tool
+    does not help.  A toolchanger parks every tool exactly while idle, which is
+    when this plugin polls, so the query must not be sent at all there."""
+
+    class _RecordingPrinter:
+        def __init__(self):
+            self.sent = []
+            self.state = None
+
+        def is_operational(self):
+            return True
+
+        def is_printing(self):
+            return False
+
+        def is_paused(self):
+            return False
+
+        def is_pausing(self):
+            return False
+
+        def is_cancelling(self):
+            return False
+
+        def commands(self, command, tags=None):
+            self.sent.append(command)
+            self.state.on_gcode_sending(None, "sending", command, None, None, tags=tags)
+            if command.startswith("M865"):
+                self.state.on_gcode_received(None, "name:PLA")
+            else:
+                self.state.on_gcode_received(None, "echo:  M862.1 T0 P0.40 A0 F1")
+
+    def _state(self, machine_type):
+        import logging
+        firmware.RESPONSE_TIMEOUT = 0.05
+        printer = self._RecordingPrinter()
+        state = firmware.FirmwareState(printer, logging.getLogger("t"))
+        printer.state = state
+        state.set_machine_type(machine_type)
+        return printer, state
+
+    def test_indx_suppresses_the_nozzle_query(self):
+        printer, state = self._state("Prusa-COREONEINDX")
+        self.assertTrue(state.nozzle_query_blocked())
+        state.refresh()
+        self.assertTrue(any(c.startswith("M865") for c in printer.sent),
+                        "the filament query is safe and must still be sent")
+        self.assertFalse(any("M862.1" in c for c in printer.sent),
+                         "M862.1 Q would fatal-error a parked toolchanger")
+        self.assertIsNone(state.nozzle(0))
+        self.assertFalse(state.nozzle_fresh(0))
+
+    def test_xl_is_also_a_toolchanger(self):
+        _, state = self._state("Prusa-XL")
+        self.assertTrue(state.nozzle_query_blocked())
+
+    def test_single_tool_printer_still_asks(self):
+        printer, state = self._state("Prusa-MK4")
+        self.assertFalse(state.nozzle_query_blocked())
+        state.refresh()
+        self.assertTrue(any("M862.1" in c for c in printer.sent))
+        self.assertEqual(state.nozzle(0)["diameter"], 0.4)
+
+    def test_unknown_machine_is_allowed(self):
+        """Never identified means almost certainly single-tool; blocking every
+        unknown printer would silently disable the nozzle check for most users."""
+        _, state = self._state(None)
+        self.assertFalse(state.nozzle_query_blocked())
+
+

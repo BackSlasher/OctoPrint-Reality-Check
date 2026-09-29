@@ -72,7 +72,10 @@ class _Settings:
         return self._values[path[0]]
 
 
-class TestCheck(unittest.TestCase):
+class _GateFixture:
+    """Shared helpers. Deliberately not a TestCase: mixing it in gives a
+    test class the fixtures without also re-running the other class's tests."""
+
     def _gcode(self, content):
         f = tempfile.NamedTemporaryFile("w", suffix=".gcode", delete=False)
         f.write(content)
@@ -110,6 +113,8 @@ class TestCheck(unittest.TestCase):
     def _nozzle(diameter=0.4):
         return {"diameter": diameter, "hardened": False, "high_flow": False}
 
+
+class TestCheck(_GateFixture, unittest.TestCase):
     def test_all_verified_passes_in_both_modes(self):
         path = self._gcode(TWO_TOOLS)
         for paranoid in (False, True):
@@ -128,12 +133,18 @@ class TestCheck(unittest.TestCase):
             self.assertFalse(plugin._check(path))
             self.assertEqual(self._levels(plugin), ["error"])
 
-    def test_nothing_loaded_in_used_tool(self):
+    def test_nothing_loaded_in_used_tool_blocks_in_both_modes(self):
+        """An explicit "nothing loaded" is an answer, not a gap: the gcode
+        extrudes from a tool the printer says is empty, so the print can only
+        come out hollow. Distinct from a tool never polled (below), which is
+        real uncertainty and still fails open."""
         path = self._gcode(TWO_TOOLS)
         nozzles = {0: self._nozzle(), 1: self._nozzle()}
-        self.assertTrue(self._plugin({0: "PETG", 1: None}, nozzles)._check(path))
-        self.assertFalse(self._plugin({0: "PETG", 1: None}, nozzles,
-                                      fail_closed=True)._check(path))
+        for paranoid in (False, True):
+            plugin = self._plugin({0: "PETG", 1: None}, nozzles,
+                                  fail_closed=paranoid)
+            self.assertFalse(plugin._check(path))
+            self.assertEqual(self._levels(plugin), ["error"])
 
     def test_tool_never_polled(self):
         # profile extruder count left at 1: tool 1 has no cached answer
@@ -236,3 +247,71 @@ class TestCheck(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestToolchangerGateBehaviour(_GateFixture, unittest.TestCase):
+    """On a toolchanger the nozzle can never be queried (the firmware
+    fatal-errors while tools are parked).  That is different from a query that
+    merely went unanswered: no user action can fix it, so paranoid mode must
+    still let the print through rather than blocking it forever."""
+
+    def _toolchanger_plugin(self, **settings):
+        plugin = self._plugin({0: "PETG", 1: "PLA"}, {}, **settings)
+        plugin._firmware.set_machine_type("Prusa-COREONEINDX")
+        return plugin
+
+    def test_passes_with_paranoid_mode_on(self):
+        path = self._gcode(TWO_TOOLS)
+        plugin = self._toolchanger_plugin(fail_closed=True)
+        self.assertTrue(plugin._check(path),
+                        "paranoid mode must not block on a check the printer "
+                        "can never answer")
+
+    def test_filament_is_still_checked(self):
+        path = self._gcode(TWO_TOOLS)
+        plugin = self._toolchanger_plugin(fail_closed=True)
+        plugin._firmware._filaments[1] = "PETG"       # gcode wants PLA there
+        self.assertFalse(plugin._check(path),
+                         "suppressing the nozzle query must not suppress the "
+                         "filament mismatch")
+
+    def test_reports_unsupported_rather_than_skipped(self):
+        path = self._gcode(TWO_TOOLS)
+        plugin = self._toolchanger_plugin()
+        self.assertTrue(plugin._check(path))
+        messages = [c.args[1].get("msg", "")
+                    for c in plugin._plugin_manager.send_plugin_message.call_args_list]
+        joined = " ".join(messages)
+        self.assertIn("not supported by this printer", joined)
+        self.assertIn("COREONEINDX", joined)
+
+
+class TestEmptyToolRegression(_GateFixture, unittest.TestCase):
+    """The 2026-09-29 incident, as a test: a rug sliced onto extruder 2 while
+    the filament sat in tools 3, 4 and 5. It printed for 40 minutes extruding
+    nothing, because the printer answers M865 for tool 2 with "nothing loaded"
+    and the gate used to treat that as a skip."""
+
+    RUG = ("; filament used [mm] = 0.00, 3679.80, 2318.09, 1892.98, 0.00, 0.00, 0.00, 0.00\n"
+           "; filament_type = PLA;PLA;PLA;PLA;PLA;PETG;PLA;PLA\n"
+           "; nozzle_diameter = 0.4,0.4,0.4,0.4,0.4,0.4,0.4,0.4\n")
+
+    def test_the_rug_incident_is_blocked(self):
+        path = self._gcode(self.RUG)
+        # tools 0 and 1 empty, 2/3/4 hold PLA - the machine's real state
+        plugin = self._plugin({0: None, 1: None, 2: "PLA", 3: "PLA", 4: "PLA"}, {})
+        plugin._firmware.set_machine_type("Prusa-COREONEINDX")
+        self.assertFalse(plugin._check(path))
+        msgs = " ".join(c.args[1].get("msg", "")
+                        for c in plugin._plugin_manager.send_plugin_message.call_args_list)
+        self.assertIn("tool 1", msgs)
+
+    def test_the_corrected_slice_passes(self):
+        """Same rug re-sliced onto extruders 3, 4 and 5 - what finally printed."""
+        fixed = ("; filament used [mm] = 0.00, 0.00, 3679.80, 1892.98, 2318.09, 0.00, 0.00, 0.00\n"
+                 "; filament_type = PLA;PLA;PLA;PLA;PLA;PETG;PLA;PLA\n"
+                 "; nozzle_diameter = 0.4,0.4,0.4,0.4,0.4,0.4,0.4,0.4\n")
+        path = self._gcode(fixed)
+        plugin = self._plugin({0: None, 1: None, 2: "PLA", 3: "PLA", 4: "PLA"}, {})
+        plugin._firmware.set_machine_type("Prusa-COREONEINDX")
+        self.assertTrue(plugin._check(path))

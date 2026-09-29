@@ -124,6 +124,13 @@ class RealityCheckPlugin(octoprint.plugin.StartupPlugin,
     #  comm hooks                                                         #
     # ------------------------------------------------------------------ #
 
+    def on_firmware_info(self, comm_instance, firmware_name, firmware_data,
+                         *args, **kwargs):
+        """M115 has been parsed.  MACHINE_TYPE decides whether the nozzle query
+        may be sent at all -- see firmware.TOOLCHANGER_MACHINE_RE."""
+        if self._firmware is not None:
+            self._firmware.set_machine_type((firmware_data or {}).get("MACHINE_TYPE"))
+
     def on_gcode_sending(self, comm_instance, phase, cmd, cmd_type, gcode, *args, **kwargs):
         if self._firmware is not None:
             self._firmware.on_gcode_sending(comm_instance, phase, cmd, cmd_type,
@@ -205,6 +212,9 @@ class RealityCheckPlugin(octoprint.plugin.StartupPlugin,
         problems: List[Dict[str, Any]] = []
         verified: List[str] = []
         skipped: List[str] = []
+        # Checks this printer can never answer. Distinct from `skipped`, which
+        # means "ask again later": paranoid mode must not block on these.
+        unsupported: List[str] = []
 
         if self._settings.get_boolean(["check_filament"]):
             if not meta["filament_types"]:
@@ -224,7 +234,23 @@ class RealityCheckPlugin(octoprint.plugin.StartupPlugin,
                     skipped.append(f"filament (stale - last query for tool {tool} "
                                    f"went unanswered)")
                 elif loaded is None:
-                    skipped.append(f"filament (printer reports none loaded in tool {tool})")
+                    # An explicit "nothing loaded" is an ANSWER, not a gap, so
+                    # this blocks rather than skipping. The two cases above are
+                    # genuine uncertainty - never asked, or the answer predates
+                    # whatever the printer was busy with - and failing open on
+                    # those is right. This one is a flat contradiction: the
+                    # gcode extrudes from a tool the printer says is empty, and
+                    # the print can only come out hollow.
+                    #
+                    # Changed 2026-09-29 after exactly that ran for 40 minutes
+                    # extruding nothing: a rug sliced onto extruder 2 while the
+                    # filament sat in tools 3, 4 and 5.
+                    problems.append(dict(
+                        text=f"gcode extrudes {wanted} from tool {tool} but the "
+                             f"printer reports nothing loaded there.",
+                        solutions=[f"Load {wanted} into tool {tool}",
+                                   "Re-slice onto the tools that are loaded",
+                                   IGNORE_SOLUTION]))
                 elif wanted.lower() != loaded.lower():
                     problems.append(dict(
                         text=f"gcode is sliced for {wanted} but printer has "
@@ -235,7 +261,15 @@ class RealityCheckPlugin(octoprint.plugin.StartupPlugin,
                 else:
                     verified.append(f"filament ({loaded})")
 
-        if self._settings.get_boolean(["check_nozzle"]):
+        if self._settings.get_boolean(["check_nozzle"]) and self._firmware.nozzle_query_blocked():
+            # Reported separately from `skipped` on purpose: paranoid mode must
+            # not block here, because no action by the user could ever satisfy
+            # it. The printer's firmware forbids the query outright -- see
+            # firmware.TOOLCHANGER_MACHINE_RE.
+            unsupported.append(
+                f"nozzle ({self._firmware.machine_type() or 'this printer'} "
+                "cannot be asked while its tools are parked)")
+        elif self._settings.get_boolean(["check_nozzle"]):
             if not meta["nozzle_diameters"]:
                 skipped.append("nozzle (gcode declares no nozzle_diameter)")
             for tool, wanted_d in enumerate(meta["nozzle_diameters"] or []):
@@ -273,10 +307,13 @@ class RealityCheckPlugin(octoprint.plugin.StartupPlugin,
                 parts.append("verified: " + ", ".join(verified))
             if skipped:
                 parts.append("SKIPPED: " + ", ".join(skipped))
+            if unsupported:
+                parts.append("not supported by this printer: "
+                             + ", ".join(unsupported))
             if not parts:
                 parts.append("nothing to check")
             self._quiet_alert("Reality check passed - " + "; ".join(parts) + ".",
-                              "info" if skipped else "success")
+                              "info" if (skipped or unsupported) else "success")
             return True
 
         return self._block(problems)
@@ -406,6 +443,7 @@ def __plugin_load__() -> None:
     global __plugin_hooks__
     __plugin_hooks__ = {
         "octoprint.plugin.softwareupdate.check_config": __plugin_implementation__.get_update_information,
+        "octoprint.comm.protocol.firmware.info": __plugin_implementation__.on_firmware_info,
         "octoprint.comm.protocol.gcode.queuing": __plugin_implementation__.gate_queuing,
         "octoprint.comm.protocol.gcode.sending": __plugin_implementation__.on_gcode_sending,
         "octoprint.comm.protocol.gcode.received": __plugin_implementation__.on_gcode_received,

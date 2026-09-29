@@ -59,6 +59,17 @@ _EMPTY_NAMES = {"", "---", "none", "?"}
 FILAMENT_ANSWER_RE = re.compile(r"^name:(.*)$", re.IGNORECASE)
 NOZZLE_ANSWER_RE = re.compile(r"M862\.1\s+T(\d+)\s+P([\d.]+)\s+A(\d)\s+F(\d)")
 
+# Buddy aborts M862.1 Q with a fatal error -- a red screen, print killed -- when
+# no tool is picked, and it checks that BEFORE reading the T parameter, so
+# naming a tool does not help (Prusa-Firmware-Buddy src/marlin_stubs/M862_1.cpp:
+# "cannot do M862.1 with no picked tool").  On a toolchanger every tool is
+# parked precisely when this plugin polls, i.e. while the printer sits idle, so
+# the query would reliably red-screen it.  Match on M115's MACHINE_TYPE and skip
+# the nozzle poll on those printers; the gate already copes with an unknown
+# nozzle.  Not just INDX: the XL parks its tools the same way and runs the same
+# firmware path.
+TOOLCHANGER_MACHINE_RE = re.compile(r"INDX|\bXL\b", re.IGNORECASE)
+
 
 def parse_filament_line(line: str) -> Optional[str]:
     """``name:PETG`` -> ``PETG``; an empty marker -> None (nothing loaded)."""
@@ -101,6 +112,12 @@ class FirmwareState:
         self._answer_re: Optional[re.Pattern] = None
         self._answer_line: Optional[str] = None
         self._response_done = threading.Event()
+
+        # M115 MACHINE_TYPE, and whether it forbids the nozzle query.
+        # Unknown machine means allowed: a printer we cannot identify is
+        # overwhelmingly likely to be a single-tool one, where the query is safe.
+        self._machine_type: Optional[str] = None
+        self._nozzle_query_blocked = False
 
         self._filaments: Dict[int, Optional[str]] = {}
         self._nozzles: Dict[int, Dict[str, Any]] = {}
@@ -187,6 +204,30 @@ class FirmwareState:
     #  cache                                                              #
     # ------------------------------------------------------------------ #
 
+    def set_machine_type(self, machine_type: Optional[str]) -> None:
+        """Record M115's MACHINE_TYPE and decide whether the nozzle query may be
+        sent at all.  See TOOLCHANGER_MACHINE_RE for why some printers forbid
+        it.  Called from the firmware-info hook, so it must not block."""
+        blocked = bool(machine_type and TOOLCHANGER_MACHINE_RE.search(machine_type))
+        with self._state_lock:
+            announce = blocked and not self._nozzle_query_blocked
+            self._machine_type = machine_type
+            self._nozzle_query_blocked = blocked
+        if announce:
+            self._logger.warning(
+                "%s is a toolchanger, so the M862.1 Q nozzle poll is disabled: "
+                "the firmware fatal-errors on it while all tools are parked, "
+                "which is whenever this plugin would ask. Nozzle checks will "
+                "report unknown on this printer.", machine_type)
+
+    def nozzle_query_blocked(self) -> bool:
+        with self._state_lock:
+            return self._nozzle_query_blocked
+
+    def machine_type(self) -> Optional[str]:
+        with self._state_lock:
+            return self._machine_type
+
     def refresh(self) -> bool:
         """Poll the firmware; only while operational and idle.  A failed
         query keeps the previous value.  Never call from the comm thread
@@ -210,16 +251,17 @@ class FirmwareState:
                     self._filaments[tool] = parse_filament_line(line)
             any_success |= line is not None
 
-            line = self._query(f"M862.1 Q T{tool}", NOZZLE_ANSWER_RE)
-            nozzle = parse_nozzle_line(line) if line is not None else None
-            with self._state_lock:
-                if nozzle is None:
-                    self._nozzle_fresh[tool] = False
-                else:
-                    answered = nozzle.pop("tool")
-                    self._nozzles[answered] = nozzle
-                    self._nozzle_fresh[answered] = True
-            any_success |= nozzle is not None
+            if not self.nozzle_query_blocked():
+                line = self._query(f"M862.1 Q T{tool}", NOZZLE_ANSWER_RE)
+                nozzle = parse_nozzle_line(line) if line is not None else None
+                with self._state_lock:
+                    if nozzle is None:
+                        self._nozzle_fresh[tool] = False
+                    else:
+                        answered = nozzle.pop("tool")
+                        self._nozzles[answered] = nozzle
+                        self._nozzle_fresh[answered] = True
+                any_success |= nozzle is not None
 
         if any_success:
             with self._state_lock:
